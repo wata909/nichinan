@@ -36,6 +36,13 @@
   #panel.closed + #btnOpen{display:block}
   .featPopup input{width:180px}
   .featPopup .row button{margin-top:4px}
+  .leaflet-bar a.locBtn{font-size:20px;font-weight:bold;color:#333;background:#fff}
+  .leaflet-bar a.locBtn.on{color:#1a73e8}
+  .leaflet-bar a.locBtn.follow{background:#1a73e8;color:#fff}
+  .locBtn.wait{animation:locBlink 1s infinite}
+  @keyframes locBlink{50%{opacity:.35}}
+  #locInfo{position:absolute;left:50%;bottom:28px;transform:translateX(-50%);z-index:1000;background:rgba(255,255,255,.92);
+    font:12px/1.4 monospace;padding:3px 8px;border-radius:6px;box-shadow:0 1px 4px rgba(0,0,0,.3);white-space:nowrap}
   .featLabel{background:rgba(255,255,255,.85);border:1px solid #c33;color:#900;font-weight:bold;padding:1px 4px}
   #dlLayers label{display:inline-block;margin-right:8px}
   #dlEst{margin-top:4px;font-size:12px}
@@ -51,6 +58,7 @@
 </head>
 <body>
 <div id="map"></div>
+<div id="locInfo" hidden></div>
 <div id="netState" hidden>オフライン（保存した範囲のみ表示）</div>
 <div id="panel">
   <div id="panelHead"><h3>鳥取県 0.5m DEMおよびCS立体図</h3><button id="btnClose" title="パネルを閉じる">×</button></div>
@@ -687,6 +695,81 @@ async function showStorage() {
     $('storageInfo').textContent = `端末の使用量 約 ${(e.usage / 1e6).toFixed(0)} MB（上限の目安 ${(e.quota / 1e9).toFixed(1)} GB）`; } catch (e) {}
 }
 renderAreas(); updateDlEst();
+
+// =====================================================================
+// 現在地（GPS）
+//   ボタン: 押す → 測位開始・現在地に追従 / 地図を動かすと追従解除 → もう一度押すと現在地へ戻って追従 / 追従中に押すと終了
+//   青い点が現在地、薄い円が測位精度。画面下に緯度経度・精度・その地点の標高（本プロダクトDEM）を表示
+// =====================================================================
+const loc = {watch: null, follow: false, last: null, first: true};
+map.createPane('pLoc').style.zIndex = 640;   // 乗算レイヤより上に出す
+const locDot = L.circleMarker([0, 0], {radius: 7, color: '#fff', weight: 2, fillColor: '#1a73e8', fillOpacity: 1, interactive: false, pane: 'pLoc'});
+const locAcc = L.circle([0, 0], {radius: 1, color: '#1a73e8', weight: 1, fillColor: '#1a73e8', fillOpacity: 0.12, interactive: false, pane: 'pLoc'});
+const LocControl = L.Control.extend({
+  options: {position: 'topleft'},
+  onAdd() {
+    const box = L.DomUtil.create('div', 'leaflet-bar leaflet-control');
+    const a = L.DomUtil.create('a', 'locBtn', box); a.href = '#'; a.title = '現在地（GPS）'; a.setAttribute('role', 'button'); a.textContent = '◎';
+    L.DomEvent.disableClickPropagation(box);
+    L.DomEvent.on(a, 'click', e => { L.DomEvent.preventDefault(e); locToggle(); });
+    loc.btn = a; return box;
+  }
+});
+new LocControl().addTo(map);
+function locUi() {
+  const b = loc.btn, on = loc.watch !== null;
+  b.className = 'locBtn' + (on ? ' on' : '') + (on && loc.follow ? ' follow' : '') + (on && !loc.last ? ' wait' : '');
+  b.title = !on ? '現在地（GPS）を表示' : loc.follow ? '現在地の表示を終了' : '現在地へ戻る';
+  $('locInfo').hidden = !on;
+}
+function locToggle() {
+  if (!('geolocation' in navigator)) { alert('この端末・ブラウザは位置情報に対応していません'); return; }
+  if (loc.watch === null) {          // 開始
+    loc.follow = true; loc.first = true; loc.last = null;
+    $('locInfo').textContent = '測位中…';
+    loc.watch = navigator.geolocation.watchPosition(locOk, locErr, {enableHighAccuracy: true, maximumAge: 0, timeout: 30000});
+  } else if (!loc.follow) {          // 追従を再開
+    loc.follow = true; if (loc.last) map.setView(loc.last, Math.max(map.getZoom(), 15));
+  } else locStop();                  // 終了
+  locUi();
+}
+function locStop() {
+  if (loc.watch !== null) navigator.geolocation.clearWatch(loc.watch);
+  loc.watch = null; loc.follow = false; loc.last = null;
+  map.removeLayer(locDot); map.removeLayer(locAcc); locUi();
+}
+let locSeq = 0;
+async function locOk(pos) {
+  const {latitude: lat, longitude: lng, accuracy: acc} = pos.coords, ll = L.latLng(lat, lng);
+  loc.last = ll;
+  locAcc.setLatLng(ll).setRadius(acc); locDot.setLatLng(ll);
+  if (!map.hasLayer(locAcc)) locAcc.addTo(map);
+  if (!map.hasLayer(locDot)) locDot.addTo(map);
+  if (loc.follow) {
+    if (loc.first) map.setView(ll, Math.max(map.getZoom(), 16));
+    else if (!map.getBounds().pad(-0.2).contains(ll)) map.panTo(ll);
+  }
+  loc.first = false; locUi();
+  const t = new Date(pos.timestamp).toLocaleTimeString('ja-JP');
+  const head = `${lat.toFixed(6)}, ${lng.toFixed(6)}  ±${Math.round(acc)} m  ${t}`;
+  $('locInfo').textContent = head;
+  // その地点の標高（本プロダクト z18 の標高PNG。保存済みならオフラインでも可）
+  const my = ++locSeq, z = MAX_NATIVE, p = map.project(ll, z);
+  const x = Math.floor(p.x / 256), y = Math.floor(p.y / 256);
+  const A = sample(await tileData(DEM_URL, z, x, y), Math.floor(p.x) - x * 256, Math.floor(p.y) - y * 256);
+  if (my === locSeq && loc.watch !== null && A.h !== null) $('locInfo').textContent = head + `  標高 ${A.h.toFixed(1)} m`;
+}
+function locErr(err) {
+  if (err.code === err.PERMISSION_DENIED) {
+    alert('位置情報の利用が許可されていません。ブラウザの設定で許可してください（iPhone: 設定→プライバシーとセキュリティ→位置情報サービス→Safari）。');
+    locStop(); return;
+  }
+  // 受信不良・タイムアウトは一時的なものとして測位を続ける（watchPosition は継続する）
+  const why = err.code === err.TIMEOUT ? 'タイムアウト' : '受信できません';
+  $('locInfo').textContent = loc.last ? $('locInfo').textContent.replace(/  （GPS.*$/, '') + `  （GPS受信待ち: ${why}）` : `測位中…（GPS受信待ち: ${why}）`;
+}
+// 地図を手で動かしたら追従を解除（現在地の表示は続ける）
+map.on('dragstart', () => { if (loc.follow) { loc.follow = false; locUi(); } });
 
 // オフライン表示と Service Worker
 const updNet = () => { $('netState').hidden = navigator.onLine; };
